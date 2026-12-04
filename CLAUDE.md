@@ -25,13 +25,13 @@ The repo is run in two phases on the target box:
 - `phase_ssh_harden()` — `/etc/ssh/sshd_config` + `/etc/ssh/sshd_config.d/*.conf` scrub
 - `phase_fail2ban()` — install + sshd jail
 - `phase_ufw()` — rules then enable (22/tcp + 80/tcp + 443/tcp + **443/udp** for Traefik HTTP/3)
-- `phase_auto_updates()` — unattended-upgrades for security + Docker packages, auto reboot, one daily slot per host
+- `phase_auto_updates()` — unattended security updates, auto reboot at a per-host time, Traefik recovery unit
 - `phase_deploy_repo()` — copy repo into the new user's home
 - `phase_summary()` — connection info + rollback hint
 
 Every phase is idempotent except `phase_ssh_key`, which always prompts and overwrites `authorized_keys` (operator can Ctrl-C at the prompt to skip — preceding phases will have already completed).
 
-`--auto-updates-only` runs `preflight` and `phase_auto_updates` alone, for boxes that were set up before the phase existed or that need a different slot.
+`--auto-updates-only` runs `preflight` and `phase_auto_updates` alone, for boxes that were set up before the phase existed or that need a different reboot time.
 
 ## Non-obvious things to know
 
@@ -41,11 +41,11 @@ Every phase is idempotent except `phase_ssh_key`, which always prompts and overw
 - **`UsePAM yes` is kept on intentionally.** Disabling it is Dokploy's recommendation but breaks `sudo` session logging and `pam_env`; with key-only + no-root-password the marginal security gain doesn't justify the breakage. See spec §10 row 5.
 - **UFW order matters.** `ufw allow 22/tcp` runs **before** `ufw enable`, otherwise the operator gets kicked out the moment default-deny activates. This ordering is encoded in `phase_ufw` and must be preserved.
 - **HTTP/3 on UDP/443.** Dokploy's Traefik publishes `443/udp` for QUIC. Most third-party Dokploy hardening guides miss this — `phase_ufw` opens it explicitly.
-- **Updates install and reboot in one slot, and the slot differs per host.** `phase_auto_updates` moves `apt-daily-upgrade.timer` to the operator's time with a drop-in (`RandomizedDelaySec=0`, `Persistent=false`) and sets `Automatic-Reboot-Time` to that time plus 30 minutes. The stock timer runs at 06:00 plus up to an hour and catches up at boot, which would restart Docker (a `docker-ce` update restarts every container) in the middle of a host's nightly jobs. The reboot time is a fixed clock time, never `"now"`: with `"now"` any run outside the slot (by hand, or one that started late) reboots on the spot.
-- **The upgrade timer is stopped before its schedule changes.** systemd counts an active timer's next run from its last one. A `daemon-reload` with a new time that has already passed today starts the upgrade job at once (reproduced 2026-12-04). Stop, write, reload, start: keep that order.
-- **One apt file, and the distro's files are never edited.** `52vps-setup-auto-updates` sorts after `20auto-upgrades` and `50unattended-upgrades`: apt appends its `origin=Docker` to the origin list and lets its scalars win. The phase then reads the effective policy back with `apt-config dump` and fails when a later file overrides it or `APT::Periodic::Enable` is `"0"` (Docker base images ship that).
-- **Held packages stay held.** Dokploy's installer pins Docker with `apt-mark hold`. The phase reports holds and never lifts them.
-- **`vps-setup-traefik-recover.service` is what makes unattended reboots safe on remote servers.** Docker can start `dokploy-traefik` before `dokploy-network` exists and does not retry; only the panel host heals itself. Do not drop the unit while automatic reboots are on.
+- **Only the reboot gets a per-host time.** Security updates install on the distro's stock schedule, because they never restart Docker (Ubuntu's `needrestart` config has `qr(^docker) => 0`). A reboot is what stops the containers, so `phase_auto_updates` sets `Automatic-Reboot-Time` to the operator's time. Keep it a fixed clock time, never `"now"`: with `"now"` any run reboots on the spot, also one started by hand.
+- **Do not reschedule `apt-daily-upgrade.timer`.** A draft of this phase moved it into a per-host slot. systemd counts an active timer's next run from its last one, so a `daemon-reload` with a new time that had already passed today started the upgrade job at once (reproduced 2026-12-04).
+- **Docker Engine is deliberately not in the unattended origins.** A draft added `origin=Docker`. Docker 29 rejects the API version that Traefik 3.1 uses, so an unattended major upgrade can take every site on a box offline, and Dokploy's installer pins Docker for that reason. Do not add it back without a version guard.
+- **One apt file, and the distro's files are never edited.** `52vps-setup-auto-updates` sorts after `20auto-upgrades` and `50unattended-upgrades`, so its values win. The phase reads the effective policy back with `apt-config dump`. When a later file overrides it, or `APT::Periodic::Enable` is `"0"` (Docker base images ship that), it deletes its own file again and fails: half of the policy in effect could mean a reboot at a time nobody chose.
+- **`vps-setup-traefik-recover.service` is what makes unattended reboots safe on remote servers.** Docker can start `dokploy-traefik` before `dokploy-network` exists and does not retry; only the panel host heals itself. The unit is `WantedBy=docker.service`, so it runs on every Docker start, at boot and after a daemon restart. Do not drop it while automatic reboots are on.
 - **No `chaifeng/ufw-docker` fix.** The "Docker bypasses UFW" fix has known footguns in swarm mode and Dokploy uses swarm. Dokploy apps stay behind Traefik on 80/443 anyway. See spec §7 and §10 row 3.
 
 ## Shared conventions
