@@ -468,11 +468,16 @@ phase_auto_updates() {
 name=dokploy-traefik
 tries=0
 while [ "$tries" -lt 30 ]; do
-    running=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null) || exit 0
-    [ "$running" = true ] && exit 0
-    if docker start "$name" >/dev/null 2>&1; then
-        echo "started $name"
-        exit 0
+    # A failed query is retried: only a daemon that answers can say the
+    # container does not exist.
+    if ids=$(docker ps -aq --filter "name=^${name}\$" 2>/dev/null); then
+        [ -z "$ids" ] && exit 0
+        running=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)
+        [ "$running" = true ] && exit 0
+        if docker start "$name" >/dev/null 2>&1; then
+            echo "started $name"
+            exit 0
+        fi
     fi
     tries=$((tries + 1))
     sleep 10
@@ -518,6 +523,12 @@ APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-Time "$reboot_time";
+// Docker Engine is updated by hand. Ubuntu's own docker.io package would
+// otherwise follow the security pocket to a new major version.
+Unattended-Upgrade::Package-Blacklist {
+        "docker.io";
+        "docker-ce";
+};
 EOF
 
     # A file sorting after ours can still override any of this. On a mismatch
@@ -532,7 +543,9 @@ EOF
         'APT::Periodic::Update-Package-Lists "1";' \
         'APT::Periodic::Unattended-Upgrade "1";' \
         'Unattended-Upgrade::Automatic-Reboot "true";' \
-        "Unattended-Upgrade::Automatic-Reboot-Time \"$reboot_time\";"; do
+        "Unattended-Upgrade::Automatic-Reboot-Time \"$reboot_time\";" \
+        'Unattended-Upgrade::Package-Blacklist:: "docker.io";' \
+        'Unattended-Upgrade::Package-Blacklist:: "docker-ce";'; do
         if ! grep -qxF "$want" <<<"$policy"; then
             restore_apt_policy "$apt_conf" "$previous"
             handle_error "Not in effect: $want (another file in /etc/apt/apt.conf.d overrides it). The update policy is as it was before."
@@ -545,7 +558,7 @@ EOF
     print_success "Security updates daily, reboot at $reboot_time when one is pending"
 
     if [[ -e /run/systemd/shutdown/scheduled ]]; then
-        print_warning "A shutdown or reboot is already queued ('shutdown --show'). This run did not change it."
+        print_warning "A shutdown or reboot is already queued (see /run/systemd/shutdown/scheduled). This run did not change it."
         print_warning "'shutdown -c' cancels it."
     fi
 }
