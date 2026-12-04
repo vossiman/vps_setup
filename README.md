@@ -67,8 +67,16 @@ Pick the reboot time for when the host's own jobs are idle. A reboot stops every
 
 To turn this on for a box that is already set up, or to change its reboot time, run only this phase. Update the checkout first: the copy an earlier setup left on the box does not know the option and would run the whole setup.
 
+As the non-root user that the first setup created (the repo copy lives in that user's home):
+
 ```bash
 cd ~/vps_setup && git pull && sudo bash setup_dokploy_host.sh --auto-updates-only
+```
+
+As root there is no `~/vps_setup`. Use a fresh clone:
+
+```bash
+git clone https://github.com/vossiman/vps_setup.git /root/vps_setup && cd /root/vps_setup && bash setup_dokploy_host.sh --auto-updates-only
 ```
 
 Check it afterwards:
