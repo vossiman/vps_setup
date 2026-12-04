@@ -55,13 +55,13 @@ Sets your global git identity and generates an ed25519 SSH key for GitHub.
 
 ## Automatic updates
 
-The box installs security updates for the operating system every day, on the distro's own schedule (Ubuntu: about 06:00 server time). When the system has a reboot pending, it reboots at the time you picked.
+The box installs updates every day, on the distro's own schedule and from the sources the distro allows for unattended installs. On Ubuntu that means security updates, at about 06:00 server time; on Debian it also covers point-release updates. When the system has a reboot pending, it reboots at the time you picked.
 
 Pick the reboot time for when the host's own jobs are idle. A reboot stops every container until the box is back up.
 
 - The time is in the server's own time zone. The prompt shows the server clock, so you can check it.
 - The reboot comes at the next occurrence of that time. With a reboot time of 05:30, an update installed at 06:30 leads to a reboot the next morning.
-- The trigger is the system's reboot marker (`/run/reboot-required`), which the daily update run checks. A kernel update you install by hand therefore leads to a reboot too, at the reboot time that follows the next daily run.
+- The trigger is the system's reboot marker (`/run/reboot-required`), which the daily update run checks. A kernel update you install by hand therefore leads to a reboot too if it leaves the marker in place, at the reboot time that follows the next daily run.
 - On the two days a year when the clocks change, a host that is not on UTC can reboot an hour off.
 - Installing the updates does not restart Docker: Ubuntu's `needrestart` leaves it alone. Other services can be restarted after a library update, containerd among them.
 
@@ -80,11 +80,11 @@ sudo cat /var/log/unattended-upgrades/unattended-upgrades.log   # exists after t
 
 Things to know:
 
-- **Docker Engine is not updated automatically.** `docker-ce` comes from Docker's own repository, which is not among the update sources. The script also puts `docker-ce` and Ubuntu's own `docker.io` on the update blacklist, because Ubuntu's security updates carry new major versions of `docker.io`. A new major version can break the proxy: Docker 29 rejects the API version that Traefik 3.1 uses, and the sites behind it go offline while the container keeps running. Dokploy's own installer pins Docker for the same reason. Update Docker by hand, together with Dokploy and Traefik.
+- **Docker Engine is not updated automatically.** `docker-ce` comes from Docker's own repository, which the stock configuration does not list as an update source. The script also puts `docker-ce` and Ubuntu's own `docker.io` on the update blacklist, because Ubuntu's security updates carry new major versions of `docker.io`. A new major version can break the proxy: Docker 29 rejects the API version that Traefik 3.1 uses, and the sites behind it go offline while the container keeps running. Dokploy's own installer pins Docker for the same reason. Update Docker by hand, together with Dokploy and Traefik.
 - **Traefik after a reboot.** Docker can start `dokploy-traefik` before the swarm network exists and then does not try again, which takes every site on the box offline. Dokploy repairs that itself only on the panel host ([Dokploy docs](https://docs.dokploy.com/docs/core/troubleshooting/instance#traefik-is-not-running-after-a-reboot)). The script installs `vps-setup-traefik-recover.service`, which starts the container whenever Docker has started and left it stopped. Reboot a box once by hand and check that its sites come back before you rely on this.
 - **Also not covered:** the Dokploy panel itself (update it in the panel under Settings), the Traefik version of each server (also in the panel), and the app containers, which only change when they are redeployed.
 
-To go back to what the distro does by default, delete `/etc/apt/apt.conf.d/52vps-setup-auto-updates`. On Ubuntu the default still installs security updates every day, without a reboot. A reboot that is already queued keeps its time; `shutdown -c` cancels it. To stop automatic installs altogether, delete that file and also set `APT::Periodic::Unattended-Upgrade "0";` in `/etc/apt/apt.conf.d/20auto-upgrades`. Then check that `apt-config dump | grep Periodic::Unattended-Upgrade` reports `"0"`: a later file in that directory can still switch it on.
+To take this script's settings away again, delete `/etc/apt/apt.conf.d/52vps-setup-auto-updates`. What remains is whatever the other files in that directory say; on a stock Ubuntu that is daily security updates without a reboot. To be sure reboots are off, check that `apt-config dump | grep Automatic-Reboot` shows nothing or `"false"`. A reboot that is already queued keeps its time; `shutdown -c` cancels it. To stop automatic installs altogether, delete that file and also set `APT::Periodic::Unattended-Upgrade "0";` in `/etc/apt/apt.conf.d/20auto-upgrades`. Then check that `apt-config dump | grep Periodic::Unattended-Upgrade` reports `"0"`: a later file in that directory can still switch it on.
 
 ## Re-running
 

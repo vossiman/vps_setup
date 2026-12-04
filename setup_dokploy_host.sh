@@ -416,13 +416,31 @@ phase_ufw() {
     ufw status verbose
 }
 
-restore_apt_policy() {
-    # $1 = our apt file, $2 = its content before this run ("" = it did not exist)
-    if [[ -n "$2" ]]; then
-        printf '%s\n' "$2" > "$1"
-    else
-        rm -f "$1"
+# Prints what is wrong with the update policy that apt config file $1 leads
+# to, for reboot time $2, or prints nothing. Scalars are read the way apt
+# reads them (key names are case-insensitive), not matched as text.
+apt_policy_problem() {
+    local p_enable=1 p_lists="" p_unattended="" p_reboot="" p_time=""
+    eval "$(APT_CONFIG="$1" apt-config shell \
+        p_enable APT::Periodic::Enable \
+        p_lists APT::Periodic::Update-Package-Lists \
+        p_unattended APT::Periodic::Unattended-Upgrade \
+        p_reboot Unattended-Upgrade::Automatic-Reboot \
+        p_time Unattended-Upgrade::Automatic-Reboot-Time)"
+    if [[ "$p_enable" =~ ^0+$ ]]; then
+        echo 'APT::Periodic::Enable is "0" in /etc/apt/apt.conf.d, so no automatic update would run.'
+        return 0
     fi
+    if [[ "$p_lists" != 1 || "$p_unattended" != 1 || "$p_reboot" != true || "$p_time" != "$2" ]]; then
+        echo "Another file in /etc/apt/apt.conf.d overrides the update policy (package lists '$p_lists', unattended upgrade '$p_unattended', automatic reboot '$p_reboot' at '$p_time')."
+        return 0
+    fi
+    local blacklist
+    blacklist=$(APT_CONFIG="$1" apt-config dump | grep -i '^Unattended-Upgrade::Package-Blacklist::' || true)
+    if ! grep -qF '"docker.io"' <<<"$blacklist" || ! grep -qF '"docker-ce"' <<<"$blacklist"; then
+        echo "The Docker entries of the update blacklist are not in effect."
+    fi
+    return 0
 }
 
 phase_auto_updates() {
@@ -465,6 +483,8 @@ phase_auto_updates() {
     cat > /usr/local/sbin/vps-setup-traefik-recover <<'EOF'
 #!/bin/sh
 # Written by vps_setup (setup_dokploy_host.sh).
+# The local daemon, whatever Docker context root has selected.
+export DOCKER_HOST=unix:///var/run/docker.sock
 name=dokploy-traefik
 tries=0
 while [ "$tries" -lt 30 ]; do
@@ -509,15 +529,22 @@ EOF
     systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 \
         || handle_error "Failed to enable the apt timers"
 
-    # The only apt file this script owns, written last. It sorts after the
+    # The only apt file this script owns, published last. It sorts after the
     # distro's 20auto-upgrades and 50unattended-upgrades, so its values win,
-    # and deleting it returns the box to the distro's own policy.
+    # and deleting it takes its settings away again.
+    #
+    # It is checked in a staged copy of apt.conf.d and only then moved into
+    # place. A file sorting after ours can still override it, and half of the
+    # policy in effect could mean a reboot at a time nobody chose.
     local apt_conf="/etc/apt/apt.conf.d/52vps-setup-auto-updates"
-    local previous=""
-    if [[ -f "$apt_conf" ]]; then
-        previous=$(<"$apt_conf")
+    local stage
+    stage=$(mktemp -d /etc/apt/.vps-setup-stage.XXXXXX) \
+        || handle_error "Failed to create a staging directory in /etc/apt"
+    if ! cp -a /etc/apt/apt.conf.d "$stage/parts"; then
+        rm -rf "$stage"
+        handle_error "Failed to copy /etc/apt/apt.conf.d for the policy check"
     fi
-    cat > "$apt_conf" <<EOF
+    cat > "$stage/parts/${apt_conf##*/}" <<EOF
 // Written by vps_setup (setup_dokploy_host.sh). Re-run the script to change it.
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -530,31 +557,19 @@ Unattended-Upgrade::Package-Blacklist {
         "docker-ce";
 };
 EOF
+    printf 'Dir::Etc::Parts "%s";\n' "$stage/parts" > "$stage/apt.conf"
 
-    # A file sorting after ours can still override any of this. On a mismatch
-    # our file goes back to what it was: half of the new policy in effect
-    # could mean a reboot at a time nobody chose.
-    local policy want
-    if ! policy=$(apt-config dump); then
-        restore_apt_policy "$apt_conf" "$previous"
-        handle_error "apt-config dump failed. The update policy is as it was before."
+    local problem
+    problem=$(apt_policy_problem "$stage/apt.conf" "$reboot_time")
+    if [[ -n "$problem" ]]; then
+        rm -rf "$stage"
+        handle_error "$problem The update policy was not changed."
     fi
-    for want in \
-        'APT::Periodic::Update-Package-Lists "1";' \
-        'APT::Periodic::Unattended-Upgrade "1";' \
-        'Unattended-Upgrade::Automatic-Reboot "true";' \
-        "Unattended-Upgrade::Automatic-Reboot-Time \"$reboot_time\";" \
-        'Unattended-Upgrade::Package-Blacklist:: "docker.io";' \
-        'Unattended-Upgrade::Package-Blacklist:: "docker-ce";'; do
-        if ! grep -qxF "$want" <<<"$policy"; then
-            restore_apt_policy "$apt_conf" "$previous"
-            handle_error "Not in effect: $want (another file in /etc/apt/apt.conf.d overrides it). The update policy is as it was before."
-        fi
-    done
-    if grep -qxF 'APT::Periodic::Enable "0";' <<<"$policy"; then
-        restore_apt_policy "$apt_conf" "$previous"
-        handle_error "APT::Periodic::Enable is \"0\" in /etc/apt/apt.conf.d, so no automatic update would run. The update policy is as it was before."
+    if ! mv -f "$stage/parts/${apt_conf##*/}" "$apt_conf"; then
+        rm -rf "$stage"
+        handle_error "Failed to write $apt_conf"
     fi
+    rm -rf "$stage"
     print_success "Security updates daily, reboot at $reboot_time when one is pending"
 
     if [[ -e /run/systemd/shutdown/scheduled ]]; then
