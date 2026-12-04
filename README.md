@@ -55,18 +55,20 @@ Sets your global git identity and generates an ed25519 SSH key for GitHub.
 
 ## Automatic updates
 
-Once a day, at the maintenance time you picked, the box installs pending security updates and Docker Engine updates. If one of them needs a reboot, it reboots right after. Nothing is installed or rebooted outside that slot.
+Once a day the box installs pending security updates and Docker Engine updates, starting at the maintenance time you picked. If one of them needs a reboot, the box reboots 30 minutes after that time.
 
 Pick a time when the host's own jobs are idle:
 
-- A Docker Engine update restarts the Docker daemon, and with it every container on the box, for about a minute.
+- A Docker Engine update restarts the Docker daemon, and with it every container on the box.
 - A reboot does the same.
 - The time is in the server's own time zone. The prompt shows the server clock, so you can check it.
+- The installs can start a few minutes late when another apt job is still running. The reboot time is fixed. A run that finishes after it, or one you start by hand, reboots at that time on the next day.
 - If the box is switched off at its slot, the run waits for the next day. It does not catch up at boot.
 
-To turn this on for a box that is already set up, or to change its slot, run only this phase:
+To turn this on for a box that is already set up, or to change its slot, run only this phase. Update the checkout first: the copy an earlier setup left on the box does not know the option and would run the whole setup.
 
 ```bash
+cd ~/vps_setup && git pull
 sudo bash setup_dokploy_host.sh --auto-updates-only
 ```
 
@@ -77,9 +79,13 @@ systemctl list-timers apt-daily-upgrade.timer     # next run
 cat /var/log/unattended-upgrades/unattended-upgrades.log
 ```
 
-To turn it off again, delete `/etc/apt/apt.conf.d/52vps-setup-auto-updates` and `/etc/systemd/system/apt-daily-upgrade.timer.d/vps-setup.conf`, then run `systemctl daemon-reload && systemctl restart apt-daily-upgrade.timer`.
+Things to know:
 
-Not covered: the Dokploy panel itself (update it in the panel under Settings), the Traefik proxy of each server (also in the panel), and the app containers, which only change when they are redeployed.
+- **Held Docker packages are not updated.** Dokploy's own installer (`dokploy.com/install.sh`) pins Docker and puts `docker-ce`, `docker-ce-cli` and `docker-ce-rootless-extras` on hold. The script lists held packages and leaves them alone. `apt-mark unhold <package>` releases one.
+- **Traefik after a reboot.** Docker can start `dokploy-traefik` before the swarm network exists and then does not try again, which takes every site on the box offline. Dokploy repairs that itself only on the panel host ([Dokploy docs](https://docs.dokploy.com/docs/core/troubleshooting/instance#traefik-is-not-running-after-a-reboot)). The script installs `vps-setup-traefik-recover.service`, which starts the container at boot when it is not running. Reboot a box once by hand and check that its sites come back before you rely on this.
+- **Not covered:** the Dokploy panel itself (update it in the panel under Settings), the Traefik version of each server (also in the panel), and the app containers, which only change when they are redeployed.
+
+To go back to what the distro does by default, delete `/etc/apt/apt.conf.d/52vps-setup-auto-updates` and `/etc/systemd/system/apt-daily-upgrade.timer.d/vps-setup.conf`, then run `systemctl daemon-reload && systemctl restart apt-daily-upgrade.timer`. On Ubuntu the default still installs security updates every day at about 06:00, without a reboot. To stop automatic installs altogether, also set `APT::Periodic::Unattended-Upgrade "0";` in `/etc/apt/apt.conf.d/20auto-upgrades`.
 
 ## Re-running
 

@@ -419,9 +419,9 @@ phase_ufw() {
 phase_auto_updates() {
     print_step "Phase 6: Automatic updates"
 
-    # One daily slot per host. Package installs and the reboot both happen in
-    # it, and a Docker Engine update restarts every container, so the slot
-    # must sit where the host's own jobs are idle.
+    # One daily slot per host. Installs start at the slot time and a needed
+    # reboot follows 30 minutes later. A Docker Engine update restarts every
+    # container, so the slot must sit where the host's own jobs are idle.
     print_info "Server clock now: $(date '+%H:%M %Z')"
     local maint_time
     while true; do
@@ -433,6 +433,13 @@ phase_auto_updates() {
         print_error "Use 24-hour HH:MM, for example 05:30"
     done
     SETUP_MAINT_TIME="$maint_time"
+
+    # A fixed clock time, never "now": a run that finishes late or is started
+    # by hand then still reboots inside the slot, the next day's if need be.
+    local reboot_minutes=$(( (10#${maint_time%:*} * 60 + 10#${maint_time#*:} + 30) % 1440 ))
+    local reboot_time
+    printf -v reboot_time '%02d:%02d' $((reboot_minutes / 60)) $((reboot_minutes % 60))
+    SETUP_REBOOT_TIME="$reboot_time"
 
     if ! command_exists unattended-upgrade; then
         print_step "Installing unattended-upgrades..."
@@ -448,22 +455,26 @@ phase_auto_updates() {
         print_success "unattended-upgrades already installed"
     fi
 
-    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+    # Stopped while its schedule changes. systemd counts an active timer's
+    # next run from its last one, so a reload with a new time that has already
+    # passed today would start the upgrade job on the spot.
+    systemctl stop apt-daily-upgrade.timer \
+        || handle_error "Failed to stop apt-daily-upgrade.timer"
+
+    # The only apt file this script owns. It sorts after the distro's
+    # 20auto-upgrades and 50unattended-upgrades: the origin is appended to
+    # their list (security updates stay as shipped) and the scalars override
+    # theirs. Deleting it returns the box to the distro's own policy.
+    cat > /etc/apt/apt.conf.d/52vps-setup-auto-updates <<EOF
+// Written by vps_setup (setup_dokploy_host.sh). Re-run the script to change it.
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
-EOF
-
-    # Sorts after the distro's 50unattended-upgrades: the origin is appended to
-    # its list (security updates stay as shipped) and the scalars override it.
-    cat > /etc/apt/apt.conf.d/52vps-setup-auto-updates <<'EOF'
-// Written by vps_setup (setup_dokploy_host.sh). Re-run the script to change it.
 Unattended-Upgrade::Origins-Pattern {
         "origin=Docker";
 };
 Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-Time "now";
+Unattended-Upgrade::Automatic-Reboot-Time "$reboot_time";
 EOF
-    print_success "Enabled security + Docker updates with automatic reboot"
 
     # Persistent=false: a run missed while the box was down must wait for the
     # next slot, not fire at boot in the middle of the host's workload.
@@ -477,19 +488,81 @@ RandomizedDelaySec=0
 Persistent=false
 EOF
 
+    # Unattended reboots need this. At boot Docker can start dokploy-traefik
+    # before the swarm network exists and does not try again, which leaves
+    # every site on the box offline. Dokploy heals that itself on the panel
+    # host only (Dokploy docs: "Traefik is not running after a reboot").
+    cat > /usr/local/sbin/vps-setup-traefik-recover <<'EOF'
+#!/bin/sh
+# Written by vps_setup (setup_dokploy_host.sh).
+name=dokploy-traefik
+tries=0
+while [ "$tries" -lt 30 ]; do
+    running=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null) || exit 0
+    [ "$running" = true ] && exit 0
+    if docker start "$name" >/dev/null 2>&1; then
+        echo "started $name"
+        exit 0
+    fi
+    tries=$((tries + 1))
+    sleep 10
+done
+echo "could not start $name" >&2
+exit 1
+EOF
+    chmod 755 /usr/local/sbin/vps-setup-traefik-recover \
+        || handle_error "Failed to chmod vps-setup-traefik-recover"
+    cat > /etc/systemd/system/vps-setup-traefik-recover.service <<'EOF'
+[Unit]
+Description=Start dokploy-traefik when Docker left it stopped at boot
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vps-setup-traefik-recover
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
     systemctl daemon-reload || handle_error "systemctl daemon-reload failed"
-    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 \
-        || handle_error "Failed to enable the apt timers"
-    systemctl restart apt-daily-upgrade.timer \
-        || handle_error "Failed to restart apt-daily-upgrade.timer"
+    systemctl enable apt-daily.timer apt-daily-upgrade.timer vps-setup-traefik-recover.service >/dev/null 2>&1 \
+        || handle_error "Failed to enable the apt timers and the Traefik recovery unit"
+    systemctl start apt-daily.timer apt-daily-upgrade.timer \
+        || handle_error "Failed to start the apt timers"
+
+    # A file sorting after ours can still switch any of this off.
+    local policy want
+    policy=$(apt-config dump) || handle_error "apt-config dump failed"
+    for want in \
+        'APT::Periodic::Unattended-Upgrade "1";' \
+        'Unattended-Upgrade::Origins-Pattern:: "origin=Docker";' \
+        'Unattended-Upgrade::Automatic-Reboot "true";' \
+        "Unattended-Upgrade::Automatic-Reboot-Time \"$reboot_time\";"; do
+        if ! grep -qxF "$want" <<<"$policy"; then
+            handle_error "Not in effect: $want (another file in /etc/apt/apt.conf.d overrides it)"
+        fi
+    done
+    if grep -qxF 'APT::Periodic::Enable "0";' <<<"$policy"; then
+        handle_error "APT::Periodic::Enable is \"0\" in /etc/apt/apt.conf.d, so no automatic update would run"
+    fi
 
     local next_run
     next_run=$(systemctl show apt-daily-upgrade.timer -p NextElapseUSecRealtime --value)
     if [[ "$next_run" != *"$maint_time"* ]]; then
         handle_error "apt-daily-upgrade.timer next run is '$next_run', expected $maint_time"
     fi
-    print_success "Updates install daily at $maint_time server time (next: $next_run)"
-    print_info "A reboot follows right after, only when an update needs one"
+    print_success "Security + Docker updates install daily from $maint_time server time (next: $next_run)"
+    print_info "A reboot follows at $reboot_time, only when an update needs one"
+
+    # Dokploy's own installer pins Docker with holds; a held package never updates.
+    local held
+    held=$(apt-mark showhold | grep -E '^(docker-|containerd)' | tr '\n' ' ')
+    if [[ -n "$held" ]]; then
+        print_warning "Held, so not updated automatically: $held"
+        print_warning "Release one with 'apt-mark unhold <package>' if you want it updated."
+    fi
 }
 
 phase_deploy_repo() {
@@ -564,8 +637,8 @@ phase_summary() {
     print_info "  • Fail2Ban:   active (sshd jail, 5 fails / 10 min / 10 min ban)"
     echo
     print_info "Automatic updates"
-    print_info "  • Daily at:   $SETUP_MAINT_TIME server time (security + Docker packages)"
-    print_info "  • Reboot:     right after, only when an update needs one"
+    print_info "  • Daily from: $SETUP_MAINT_TIME server time (security + Docker packages)"
+    print_info "  • Reboot:     $SETUP_REBOOT_TIME, only when an update needs one"
     echo
     print_info "Connection details"
     print_info "  • SSH:        ssh $SETUP_USERNAME@$server_ip"
@@ -588,6 +661,7 @@ main() {
     local SSHD_BACKUP_FILE=""
     local DEPLOYED_REPO_DIR=""
     local SETUP_MAINT_TIME=""
+    local SETUP_REBOOT_TIME=""
 
     if [[ "${1:-}" == "--auto-updates-only" ]]; then
         preflight
