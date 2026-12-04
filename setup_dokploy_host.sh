@@ -416,11 +416,20 @@ phase_ufw() {
     ufw status verbose
 }
 
+restore_apt_policy() {
+    # $1 = our apt file, $2 = its content before this run ("" = it did not exist)
+    if [[ -n "$2" ]]; then
+        printf '%s\n' "$2" > "$1"
+    else
+        rm -f "$1"
+    fi
+}
+
 phase_auto_updates() {
     print_step "Phase 6: Automatic updates"
 
     # Security updates install on the distro's own daily schedule. They never
-    # restart Docker (needrestart skips it), so only the reboot interrupts the
+    # restart Docker (needrestart skips it), so the reboot is what stops the
     # containers and only the reboot gets a per-host time.
     print_info "Server clock now: $(date '+%H:%M %Z')"
     local reboot_time
@@ -448,43 +457,11 @@ phase_auto_updates() {
         print_success "unattended-upgrades already installed"
     fi
 
-    # The only apt file this script owns. It sorts after the distro's
-    # 20auto-upgrades and 50unattended-upgrades, so its values win, and
-    # deleting it returns the box to the distro's own policy.
-    local apt_conf="/etc/apt/apt.conf.d/52vps-setup-auto-updates"
-    cat > "$apt_conf" <<EOF
-// Written by vps_setup (setup_dokploy_host.sh). Re-run the script to change it.
-APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "1";
-Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-Time "$reboot_time";
-EOF
-
-    # A file sorting after ours can still override any of this. Our file is
-    # removed again on a mismatch: half of it in effect could mean a reboot
-    # at a time nobody chose.
-    local policy want
-    policy=$(apt-config dump) || { rm -f "$apt_conf"; handle_error "apt-config dump failed"; }
-    for want in \
-        'APT::Periodic::Update-Package-Lists "1";' \
-        'APT::Periodic::Unattended-Upgrade "1";' \
-        'Unattended-Upgrade::Automatic-Reboot "true";' \
-        "Unattended-Upgrade::Automatic-Reboot-Time \"$reboot_time\";"; do
-        if ! grep -qxF "$want" <<<"$policy"; then
-            rm -f "$apt_conf"
-            handle_error "Not in effect: $want (another file in /etc/apt/apt.conf.d overrides it). Nothing was changed."
-        fi
-    done
-    if grep -qxF 'APT::Periodic::Enable "0";' <<<"$policy"; then
-        rm -f "$apt_conf"
-        handle_error "APT::Periodic::Enable is \"0\" in /etc/apt/apt.conf.d, so no automatic update would run. Nothing was changed."
-    fi
-    print_success "Security updates daily, reboot at $reboot_time when one is pending"
-
-    # Unattended reboots need this. When Docker starts it can bring up
-    # dokploy-traefik before the swarm network exists and does not try again,
-    # which leaves every site on the box offline. Dokploy heals that itself on
-    # the panel host only (Dokploy docs: "Traefik is not running after a reboot").
+    # Goes in before the reboot policy below: unattended reboots are only safe
+    # with it. When Docker starts it can bring up dokploy-traefik before the
+    # swarm network exists and does not try again, which leaves every site on
+    # the box offline. Dokploy heals that itself on the panel host only
+    # (Dokploy docs: "Traefik is not running after a reboot").
     cat > /usr/local/sbin/vps-setup-traefik-recover <<'EOF'
 #!/bin/sh
 # Written by vps_setup (setup_dokploy_host.sh).
@@ -519,18 +496,56 @@ ExecStart=/usr/local/sbin/vps-setup-traefik-recover
 [Install]
 WantedBy=docker.service
 EOF
-
     systemctl daemon-reload || handle_error "systemctl daemon-reload failed"
-    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 \
-        || handle_error "Failed to enable the apt timers"
     systemctl enable vps-setup-traefik-recover.service >/dev/null 2>&1 \
         || handle_error "Failed to enable vps-setup-traefik-recover.service"
     print_success "Traefik recovery runs on every Docker start"
 
-    local queued_usec
-    queued_usec=$(sed -n 's/^USEC=//p' /run/systemd/shutdown/scheduled 2>/dev/null)
-    if [[ -n "$queued_usec" ]]; then
-        print_warning "A reboot is already queued for $(date -d "@$((queued_usec / 1000000))" '+%a %H:%M %Z') and keeps that time."
+    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 \
+        || handle_error "Failed to enable the apt timers"
+
+    # The only apt file this script owns, written last. It sorts after the
+    # distro's 20auto-upgrades and 50unattended-upgrades, so its values win,
+    # and deleting it returns the box to the distro's own policy.
+    local apt_conf="/etc/apt/apt.conf.d/52vps-setup-auto-updates"
+    local previous=""
+    if [[ -f "$apt_conf" ]]; then
+        previous=$(<"$apt_conf")
+    fi
+    cat > "$apt_conf" <<EOF
+// Written by vps_setup (setup_dokploy_host.sh). Re-run the script to change it.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "$reboot_time";
+EOF
+
+    # A file sorting after ours can still override any of this. On a mismatch
+    # our file goes back to what it was: half of the new policy in effect
+    # could mean a reboot at a time nobody chose.
+    local policy want
+    if ! policy=$(apt-config dump); then
+        restore_apt_policy "$apt_conf" "$previous"
+        handle_error "apt-config dump failed. The update policy is as it was before."
+    fi
+    for want in \
+        'APT::Periodic::Update-Package-Lists "1";' \
+        'APT::Periodic::Unattended-Upgrade "1";' \
+        'Unattended-Upgrade::Automatic-Reboot "true";' \
+        "Unattended-Upgrade::Automatic-Reboot-Time \"$reboot_time\";"; do
+        if ! grep -qxF "$want" <<<"$policy"; then
+            restore_apt_policy "$apt_conf" "$previous"
+            handle_error "Not in effect: $want (another file in /etc/apt/apt.conf.d overrides it). The update policy is as it was before."
+        fi
+    done
+    if grep -qxF 'APT::Periodic::Enable "0";' <<<"$policy"; then
+        restore_apt_policy "$apt_conf" "$previous"
+        handle_error "APT::Periodic::Enable is \"0\" in /etc/apt/apt.conf.d, so no automatic update would run. The update policy is as it was before."
+    fi
+    print_success "Security updates daily, reboot at $reboot_time when one is pending"
+
+    if [[ -e /run/systemd/shutdown/scheduled ]]; then
+        print_warning "A shutdown or reboot is already queued ('shutdown --show'). This run did not change it."
         print_warning "'shutdown -c' cancels it."
     fi
 }
@@ -625,6 +640,9 @@ phase_summary() {
 }
 
 main() {
+    # Files written below must not inherit a loose umask from the root shell.
+    umask 022
+
     local SETUP_USERNAME=""
     local SETUP_USER_PREEXISTED=false
     local SETUP_SSH_KEY_INSTALLED=false

@@ -61,8 +61,9 @@ Pick the reboot time for when the host's own jobs are idle. A reboot stops every
 
 - The time is in the server's own time zone. The prompt shows the server clock, so you can check it.
 - The reboot comes at the next occurrence of that time. With a reboot time of 05:30, an update installed at 06:30 leads to a reboot the next morning.
-- The trigger is the system's reboot marker (`/run/reboot-required`), not the update run. A kernel update you install by hand leads to a reboot at that time too.
-- Installing the updates does not restart Docker or the containers. Ubuntu's `needrestart` leaves Docker alone.
+- The trigger is the system's reboot marker (`/run/reboot-required`), which the daily update run checks. A kernel update you install by hand therefore leads to a reboot too, at the reboot time that follows the next daily run.
+- On the two days a year when the clocks change, a host that is not on UTC can reboot an hour off.
+- Installing the updates does not restart Docker: Ubuntu's `needrestart` leaves it alone. Other services can be restarted after a library update, containerd among them.
 
 To turn this on for a box that is already set up, or to change its reboot time, run only this phase. Update the checkout first: the copy an earlier setup left on the box does not know the option and would run the whole setup.
 
@@ -74,16 +75,16 @@ Check it afterwards:
 
 ```bash
 apt-config dump | grep -E 'Automatic-Reboot|Periodic::Unattended'
-cat /var/log/unattended-upgrades/unattended-upgrades.log
+sudo cat /var/log/unattended-upgrades/unattended-upgrades.log   # exists after the first run
 ```
 
 Things to know:
 
-- **Docker Engine is not updated automatically.** A new major version can break the proxy: Docker 29 rejects the API version that Traefik 3.1 uses, and the sites behind it go offline while the container keeps running. Dokploy's own installer pins Docker for the same reason. Update Docker by hand, together with Dokploy and Traefik.
+- **Docker Engine is not updated automatically.** Its packages (`docker-ce`) come from Docker's own repository, which is not among the update sources. A new major version can break the proxy: Docker 29 rejects the API version that Traefik 3.1 uses, and the sites behind it go offline while the container keeps running. Dokploy's own installer pins Docker for the same reason. Update Docker by hand, together with Dokploy and Traefik.
 - **Traefik after a reboot.** Docker can start `dokploy-traefik` before the swarm network exists and then does not try again, which takes every site on the box offline. Dokploy repairs that itself only on the panel host ([Dokploy docs](https://docs.dokploy.com/docs/core/troubleshooting/instance#traefik-is-not-running-after-a-reboot)). The script installs `vps-setup-traefik-recover.service`, which starts the container whenever Docker has started and left it stopped. Reboot a box once by hand and check that its sites come back before you rely on this.
 - **Also not covered:** the Dokploy panel itself (update it in the panel under Settings), the Traefik version of each server (also in the panel), and the app containers, which only change when they are redeployed.
 
-To go back to what the distro does by default, delete `/etc/apt/apt.conf.d/52vps-setup-auto-updates`. On Ubuntu the default still installs security updates every day, without a reboot. A reboot that is already queued keeps its time; `shutdown -c` cancels it. To stop automatic installs altogether, set `APT::Periodic::Unattended-Upgrade "0";` in `/etc/apt/apt.conf.d/20auto-upgrades`.
+To go back to what the distro does by default, delete `/etc/apt/apt.conf.d/52vps-setup-auto-updates`. On Ubuntu the default still installs security updates every day, without a reboot. A reboot that is already queued keeps its time; `shutdown -c` cancels it. To stop automatic installs altogether, delete that file and also set `APT::Periodic::Unattended-Upgrade "0";` in `/etc/apt/apt.conf.d/20auto-upgrades`.
 
 ## Re-running
 
