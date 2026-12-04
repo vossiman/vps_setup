@@ -2,8 +2,9 @@
 
 # setup_dokploy_host.sh
 # Post-Dokploy host hardening: creates a non-root sudo+docker user,
-# hardens SSH, installs and enables UFW + Fail2Ban.
+# hardens SSH, installs and enables UFW + Fail2Ban, turns on automatic updates.
 # Run as root after Dokploy has been installed.
+# --auto-updates-only runs just the automatic-updates phase on an existing box.
 
 set -e
 
@@ -198,7 +199,8 @@ phase_ssh_key() {
 
 backup_ssh_config() {
     local config_file="/etc/ssh/sshd_config"
-    local backup_file="/etc/ssh/sshd_config.backup.$(date +%Y%m%d_%H%M%S)"
+    local backup_file
+    backup_file="/etc/ssh/sshd_config.backup.$(date +%Y%m%d_%H%M%S)"
 
     if cp "$config_file" "$backup_file"; then
         print_success "Backed up sshd_config to: $backup_file"
@@ -210,7 +212,8 @@ backup_ssh_config() {
 
 handle_sshd_config_d() {
     local config_dir="/etc/ssh/sshd_config.d"
-    local backup_dir="/etc/ssh/sshd_config.d.backup.$(date +%Y%m%d_%H%M%S)"
+    local backup_dir
+    backup_dir="/etc/ssh/sshd_config.d.backup.$(date +%Y%m%d_%H%M%S)"
 
     if [[ ! -d "$config_dir" ]]; then
         print_info "No sshd_config.d directory found, skipping"
@@ -413,8 +416,84 @@ phase_ufw() {
     ufw status verbose
 }
 
+phase_auto_updates() {
+    print_step "Phase 6: Automatic updates"
+
+    # One daily slot per host. Package installs and the reboot both happen in
+    # it, and a Docker Engine update restarts every container, so the slot
+    # must sit where the host's own jobs are idle.
+    print_info "Server clock now: $(date '+%H:%M %Z')"
+    local maint_time
+    while true; do
+        read -r -p "Daily maintenance time, HH:MM in server time [05:30]: " maint_time
+        maint_time="${maint_time:-05:30}"
+        if [[ "$maint_time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+            break
+        fi
+        print_error "Use 24-hour HH:MM, for example 05:30"
+    done
+    SETUP_MAINT_TIME="$maint_time"
+
+    if ! command_exists unattended-upgrade; then
+        print_step "Installing unattended-upgrades..."
+        export DEBIAN_FRONTEND=noninteractive
+        if ! apt-get update >/dev/null; then
+            handle_error "apt-get update failed (see stderr for details)"
+        fi
+        if ! apt-get install -y unattended-upgrades >/dev/null; then
+            handle_error "Failed to install unattended-upgrades (see stderr for details)"
+        fi
+        print_success "unattended-upgrades installed"
+    else
+        print_success "unattended-upgrades already installed"
+    fi
+
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+
+    # Sorts after the distro's 50unattended-upgrades: the origin is appended to
+    # its list (security updates stay as shipped) and the scalars override it.
+    cat > /etc/apt/apt.conf.d/52vps-setup-auto-updates <<'EOF'
+// Written by vps_setup (setup_dokploy_host.sh). Re-run the script to change it.
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Docker";
+};
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "now";
+EOF
+    print_success "Enabled security + Docker updates with automatic reboot"
+
+    # Persistent=false: a run missed while the box was down must wait for the
+    # next slot, not fire at boot in the middle of the host's workload.
+    local dropin_dir="/etc/systemd/system/apt-daily-upgrade.timer.d"
+    mkdir -p "$dropin_dir" || handle_error "Failed to create $dropin_dir"
+    cat > "$dropin_dir/vps-setup.conf" <<EOF
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* $maint_time
+RandomizedDelaySec=0
+Persistent=false
+EOF
+
+    systemctl daemon-reload || handle_error "systemctl daemon-reload failed"
+    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 \
+        || handle_error "Failed to enable the apt timers"
+    systemctl restart apt-daily-upgrade.timer \
+        || handle_error "Failed to restart apt-daily-upgrade.timer"
+
+    local next_run
+    next_run=$(systemctl show apt-daily-upgrade.timer -p NextElapseUSecRealtime --value)
+    if [[ "$next_run" != *"$maint_time"* ]]; then
+        handle_error "apt-daily-upgrade.timer next run is '$next_run', expected $maint_time"
+    fi
+    print_success "Updates install daily at $maint_time server time (next: $next_run)"
+    print_info "A reboot follows right after, only when an update needs one"
+}
+
 phase_deploy_repo() {
-    print_step "Phase 6: Copy repo to /home/$SETUP_USERNAME/"
+    print_step "Phase 7: Copy repo to /home/$SETUP_USERNAME/"
 
     local script_dir
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -447,9 +526,11 @@ phase_deploy_repo() {
         handle_error "Failed to chown $target_repo_dir"
     fi
 
-    chmod 700 "$target_repo_dir/setup_git.sh" 2>/dev/null && \
-        print_success "setup_git.sh is executable" || \
+    if chmod 700 "$target_repo_dir/setup_git.sh" 2>/dev/null; then
+        print_success "setup_git.sh is executable"
+    else
         print_warning "Could not chmod setup_git.sh (file may be missing)"
+    fi
 
     DEPLOYED_REPO_DIR="$target_repo_dir"
 }
@@ -482,6 +563,10 @@ phase_summary() {
     print_info "  • UFW:        active (22/tcp, 80/tcp, 443/tcp, 443/udp)"
     print_info "  • Fail2Ban:   active (sshd jail, 5 fails / 10 min / 10 min ban)"
     echo
+    print_info "Automatic updates"
+    print_info "  • Daily at:   $SETUP_MAINT_TIME server time (security + Docker packages)"
+    print_info "  • Reboot:     right after, only when an update needs one"
+    echo
     print_info "Connection details"
     print_info "  • SSH:        ssh $SETUP_USERNAME@$server_ip"
     if [[ -n "$DEPLOYED_REPO_DIR" ]]; then
@@ -502,6 +587,16 @@ main() {
     local SETUP_SSH_KEY_INSTALLED=false
     local SSHD_BACKUP_FILE=""
     local DEPLOYED_REPO_DIR=""
+    local SETUP_MAINT_TIME=""
+
+    if [[ "${1:-}" == "--auto-updates-only" ]]; then
+        preflight
+        echo
+        phase_auto_updates
+        return 0
+    elif [[ $# -gt 0 ]]; then
+        handle_error "Unknown argument: $1 (the only option is --auto-updates-only)"
+    fi
 
     echo
     print_info "🚀 Starting Dokploy host setup..."
@@ -517,6 +612,8 @@ main() {
     phase_fail2ban
     echo
     phase_ufw
+    echo
+    phase_auto_updates
     echo
     phase_deploy_repo
     echo

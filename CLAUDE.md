@@ -10,7 +10,7 @@ Two Bash scripts that harden a Dokploy-installed Hetzner VPS. There is no build,
 
 The repo is run in two phases on the target box:
 
-1. `setup_dokploy_host.sh` — runs as **root** after Dokploy has been installed (Hetzner UI provisions the box → user installs Dokploy → THEN this script). Creates a non-root user with sudo + docker group memberships, hardens SSH, installs+enables Fail2Ban and UFW, then copies the entire repo to `/home/<user>/<repo>/` so the second-phase script is reachable.
+1. `setup_dokploy_host.sh` — runs as **root** after Dokploy has been installed (Hetzner UI provisions the box → user installs Dokploy → THEN this script). Creates a non-root user with sudo + docker group memberships, hardens SSH, installs+enables Fail2Ban and UFW, turns on automatic updates, then copies the entire repo to `/home/<user>/<repo>/` so the second-phase script is reachable.
 2. `setup_git.sh` — runs as the **non-root user** that step 1 created. Optional. Configures git identity and a GitHub SSH key, in case the operator wants to do manual git work on the server.
 
 `install_docker_stuff.sh` and the old `setup_new_host.sh` were removed when the repo was adapted for Dokploy — Dokploy installs Docker; the old "bare-VPS bootstrap" intent no longer applies.
@@ -25,10 +25,13 @@ The repo is run in two phases on the target box:
 - `phase_ssh_harden()` — `/etc/ssh/sshd_config` + `/etc/ssh/sshd_config.d/*.conf` scrub
 - `phase_fail2ban()` — install + sshd jail
 - `phase_ufw()` — rules then enable (22/tcp + 80/tcp + 443/tcp + **443/udp** for Traefik HTTP/3)
+- `phase_auto_updates()` — unattended-upgrades for security + Docker packages, auto reboot, one daily slot per host
 - `phase_deploy_repo()` — copy repo into the new user's home
 - `phase_summary()` — connection info + rollback hint
 
 Every phase is idempotent except `phase_ssh_key`, which always prompts and overwrites `authorized_keys` (operator can Ctrl-C at the prompt to skip — preceding phases will have already completed).
+
+`--auto-updates-only` runs `preflight` and `phase_auto_updates` alone, for boxes that were set up before the phase existed or that need a different slot.
 
 ## Non-obvious things to know
 
@@ -38,6 +41,8 @@ Every phase is idempotent except `phase_ssh_key`, which always prompts and overw
 - **`UsePAM yes` is kept on intentionally.** Disabling it is Dokploy's recommendation but breaks `sudo` session logging and `pam_env`; with key-only + no-root-password the marginal security gain doesn't justify the breakage. See spec §10 row 5.
 - **UFW order matters.** `ufw allow 22/tcp` runs **before** `ufw enable`, otherwise the operator gets kicked out the moment default-deny activates. This ordering is encoded in `phase_ufw` and must be preserved.
 - **HTTP/3 on UDP/443.** Dokploy's Traefik publishes `443/udp` for QUIC. Most third-party Dokploy hardening guides miss this — `phase_ufw` opens it explicitly.
+- **Updates install and reboot in one slot, and the slot differs per host.** `phase_auto_updates` moves `apt-daily-upgrade.timer` to the operator's time with a drop-in (`RandomizedDelaySec=0`, `Persistent=false`) and sets `Automatic-Reboot-Time "now"`, so the reboot follows the install directly. The stock timer runs at 06:00 plus up to an hour and catches up at boot, which would restart Docker (a `docker-ce` update restarts every container) in the middle of a host's nightly jobs. Keep both halves pinned to the slot when changing this.
+- **The distro's `50unattended-upgrades` is never edited.** Our `52vps-setup-auto-updates` sorts after it: apt appends its `origin=Docker` to the origin list and lets its scalars win. Security origins stay as the distro ships them.
 - **No `chaifeng/ufw-docker` fix.** The "Docker bypasses UFW" fix has known footguns in swarm mode and Dokploy uses swarm. Dokploy apps stay behind Traefik on 80/443 anyway. See spec §7 and §10 row 3.
 
 ## Shared conventions
