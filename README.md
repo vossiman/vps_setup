@@ -2,7 +2,7 @@
 
 Two scripts to harden a freshly Dokploy-installed Hetzner VPS:
 
-1. `setup_dokploy_host.sh` — runs as **root** after Dokploy is installed. Creates a non-root user with sudo + docker group, hardens SSH, installs UFW + Fail2Ban, copies this repo into the new user's home.
+1. `setup_dokploy_host.sh` — runs as **root** after Dokploy is installed. Creates a non-root user with sudo + docker group, hardens SSH, installs UFW + Fail2Ban, turns on automatic updates, copies this repo into the new user's home.
 2. `setup_git.sh` — optional, runs as the **non-root user**. Configures Git identity and a GitHub SSH key for occasional manual git work on the server.
 
 ## Prerequisites
@@ -27,6 +27,7 @@ You will be prompted for:
 - a username (default `vossi`)
 - a password for that user (used for `sudo`, not for SSH login)
 - your SSH public key (paste the contents of your `.pub` file)
+- a reboot time for updates that need one (default `05:30`, in the server's own time zone)
 
 The script then:
 - creates the user, adds it to `sudo` and `docker` groups
@@ -35,6 +36,7 @@ The script then:
 - strips conflicting directives from `/etc/ssh/sshd_config.d/*.conf`
 - installs and enables Fail2Ban with a standard sshd jail
 - installs UFW, opens 22/tcp + 80/tcp + 443/tcp + 443/udp, and enables it
+- turns on automatic security updates with an automatic reboot (see below)
 - copies this repo into the new user's home
 
 **Test the new SSH login in a second terminal before closing the original session.** The script prints rollback instructions at the end in case anything goes wrong.
@@ -50,6 +52,39 @@ bash setup_git.sh
 ```
 
 Sets your global git identity and generates an ed25519 SSH key for GitHub.
+
+## Automatic updates
+
+The box installs updates every day, on the distro's own schedule and from the sources the distro allows for unattended installs. On Ubuntu that means security updates, at about 06:00 server time; on Debian it also covers point-release updates. When the system has a reboot pending, it reboots at the time you picked.
+
+Pick the reboot time for when the host's own jobs are idle. A reboot stops every container until the box is back up.
+
+- The time is in the server's own time zone. The prompt shows the server clock, so you can check it.
+- The reboot comes at the next occurrence of that time. With a reboot time of 05:30, an update installed at 06:30 leads to a reboot the next morning.
+- The trigger is the system's reboot marker (`/run/reboot-required`), which the daily update run checks. A kernel update you install by hand therefore leads to a reboot too if it leaves the marker in place, at the reboot time that follows the next daily run.
+- On the two days a year when the clocks change, a host that is not on UTC can reboot an hour off.
+- Installing the updates does not restart Docker: Ubuntu's `needrestart` leaves it alone. Other services can be restarted after a library update, containerd among them.
+
+To turn this on for a box that is already set up, or to change its reboot time, run only this phase. Update the checkout first: the copy an earlier setup left on the box does not know the option and would run the whole setup.
+
+```bash
+cd ~/vps_setup && git pull && sudo bash setup_dokploy_host.sh --auto-updates-only
+```
+
+Check it afterwards:
+
+```bash
+apt-config dump | grep -E 'Automatic-Reboot|Periodic::Unattended'
+sudo cat /var/log/unattended-upgrades/unattended-upgrades.log   # exists after the first run
+```
+
+Things to know:
+
+- **Docker Engine is not updated automatically.** `docker-ce` comes from Docker's own repository, which the stock configuration does not list as an update source. The script also puts `docker-ce` and Ubuntu's own `docker.io` on the update blacklist, because Ubuntu's security updates carry new major versions of `docker.io`. A new major version can break the proxy: Docker 29 rejects the API version that Traefik 3.1 uses, and the sites behind it go offline while the container keeps running. Dokploy's own installer pins Docker for the same reason. Update Docker by hand, together with Dokploy and Traefik.
+- **Traefik after a reboot.** Docker can start `dokploy-traefik` before the swarm network exists and then does not try again, which takes every site on the box offline. Dokploy repairs that itself only on the panel host ([Dokploy docs](https://docs.dokploy.com/docs/core/troubleshooting/instance#traefik-is-not-running-after-a-reboot)). The script installs `vps-setup-traefik-recover.service`, which starts the container whenever Docker has started and left it stopped. Reboot a box once by hand and check that its sites come back before you rely on this.
+- **Also not covered:** the Dokploy panel itself (update it in the panel under Settings), the Traefik version of each server (also in the panel), and the app containers, which only change when they are redeployed.
+
+To take this script's settings away again, delete `/etc/apt/apt.conf.d/52vps-setup-auto-updates`. What remains is whatever the other files in that directory say; on a stock Ubuntu that is daily security updates without a reboot. To be sure reboots are off, check that `apt-config dump | grep Automatic-Reboot` shows nothing or `"false"`. A reboot that is already queued keeps its time; `shutdown -c` cancels it. To stop automatic installs altogether, delete that file and also set `APT::Periodic::Unattended-Upgrade "0";` in `/etc/apt/apt.conf.d/20auto-upgrades`. Then check that `apt-config dump | grep Periodic::Unattended-Upgrade` reports `"0"`: a later file in that directory can still switch it on.
 
 ## Re-running
 

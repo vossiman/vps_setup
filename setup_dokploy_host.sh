@@ -2,8 +2,9 @@
 
 # setup_dokploy_host.sh
 # Post-Dokploy host hardening: creates a non-root sudo+docker user,
-# hardens SSH, installs and enables UFW + Fail2Ban.
+# hardens SSH, installs and enables UFW + Fail2Ban, turns on automatic updates.
 # Run as root after Dokploy has been installed.
+# --auto-updates-only runs just the automatic-updates phase on an existing box.
 
 set -e
 
@@ -198,7 +199,8 @@ phase_ssh_key() {
 
 backup_ssh_config() {
     local config_file="/etc/ssh/sshd_config"
-    local backup_file="/etc/ssh/sshd_config.backup.$(date +%Y%m%d_%H%M%S)"
+    local backup_file
+    backup_file="/etc/ssh/sshd_config.backup.$(date +%Y%m%d_%H%M%S)"
 
     if cp "$config_file" "$backup_file"; then
         print_success "Backed up sshd_config to: $backup_file"
@@ -210,7 +212,8 @@ backup_ssh_config() {
 
 handle_sshd_config_d() {
     local config_dir="/etc/ssh/sshd_config.d"
-    local backup_dir="/etc/ssh/sshd_config.d.backup.$(date +%Y%m%d_%H%M%S)"
+    local backup_dir
+    backup_dir="/etc/ssh/sshd_config.d.backup.$(date +%Y%m%d_%H%M%S)"
 
     if [[ ! -d "$config_dir" ]]; then
         print_info "No sshd_config.d directory found, skipping"
@@ -413,8 +416,170 @@ phase_ufw() {
     ufw status verbose
 }
 
+# Prints what is wrong with the update policy that apt config file $1 leads
+# to, for reboot time $2, or prints nothing. Scalars are read the way apt
+# reads them (key names are case-insensitive), not matched as text.
+apt_policy_problem() {
+    local p_enable=1 p_lists="" p_unattended="" p_reboot="" p_time=""
+    eval "$(APT_CONFIG="$1" apt-config shell \
+        p_enable APT::Periodic::Enable \
+        p_lists APT::Periodic::Update-Package-Lists \
+        p_unattended APT::Periodic::Unattended-Upgrade \
+        p_reboot Unattended-Upgrade::Automatic-Reboot \
+        p_time Unattended-Upgrade::Automatic-Reboot-Time)"
+    if [[ "$p_enable" =~ ^0+$ ]]; then
+        echo 'APT::Periodic::Enable is "0" in /etc/apt/apt.conf.d, so no automatic update would run.'
+        return 0
+    fi
+    if [[ "$p_lists" != 1 || "$p_unattended" != 1 || "$p_reboot" != true || "$p_time" != "$2" ]]; then
+        echo "Another file in /etc/apt/apt.conf.d overrides the update policy (package lists '$p_lists', unattended upgrade '$p_unattended', automatic reboot '$p_reboot' at '$p_time')."
+        return 0
+    fi
+    local blacklist
+    blacklist=$(APT_CONFIG="$1" apt-config dump | grep -i '^Unattended-Upgrade::Package-Blacklist::' || true)
+    if ! grep -qF '"docker.io"' <<<"$blacklist" || ! grep -qF '"docker-ce"' <<<"$blacklist"; then
+        echo "The Docker entries of the update blacklist are not in effect."
+    fi
+    return 0
+}
+
+phase_auto_updates() {
+    print_step "Phase 6: Automatic updates"
+
+    # Security updates install on the distro's own daily schedule. They never
+    # restart Docker (needrestart skips it), so the reboot is what stops the
+    # containers and only the reboot gets a per-host time.
+    print_info "Server clock now: $(date '+%H:%M %Z')"
+    local reboot_time
+    while true; do
+        read -r -p "Reboot time when an update needs one, HH:MM in server time [05:30]: " reboot_time
+        reboot_time="${reboot_time:-05:30}"
+        if [[ "$reboot_time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+            break
+        fi
+        print_error "Use 24-hour HH:MM, for example 05:30"
+    done
+    SETUP_REBOOT_TIME="$reboot_time"
+
+    if ! command_exists unattended-upgrade; then
+        print_step "Installing unattended-upgrades..."
+        export DEBIAN_FRONTEND=noninteractive
+        if ! apt-get update >/dev/null; then
+            handle_error "apt-get update failed (see stderr for details)"
+        fi
+        if ! apt-get install -y unattended-upgrades >/dev/null; then
+            handle_error "Failed to install unattended-upgrades (see stderr for details)"
+        fi
+        print_success "unattended-upgrades installed"
+    else
+        print_success "unattended-upgrades already installed"
+    fi
+
+    # Goes in before the reboot policy below: unattended reboots are only safe
+    # with it. When Docker starts it can bring up dokploy-traefik before the
+    # swarm network exists and does not try again, which leaves every site on
+    # the box offline. Dokploy heals that itself on the panel host only
+    # (Dokploy docs: "Traefik is not running after a reboot").
+    cat > /usr/local/sbin/vps-setup-traefik-recover <<'EOF'
+#!/bin/sh
+# Written by vps_setup (setup_dokploy_host.sh).
+# The local daemon, whatever Docker context root has selected.
+export DOCKER_HOST=unix:///var/run/docker.sock
+name=dokploy-traefik
+tries=0
+while [ "$tries" -lt 30 ]; do
+    # A failed query is retried: only a daemon that answers can say the
+    # container does not exist.
+    if ids=$(docker ps -aq --filter "name=^${name}\$" 2>/dev/null); then
+        [ -z "$ids" ] && exit 0
+        running=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)
+        [ "$running" = true ] && exit 0
+        if docker start "$name" >/dev/null 2>&1; then
+            echo "started $name"
+            exit 0
+        fi
+    fi
+    tries=$((tries + 1))
+    sleep 10
+done
+echo "could not start $name" >&2
+exit 1
+EOF
+    chmod 755 /usr/local/sbin/vps-setup-traefik-recover \
+        || handle_error "Failed to chmod vps-setup-traefik-recover"
+    # WantedBy=docker.service: runs on every Docker start, at boot and after a
+    # daemon restart alike.
+    cat > /etc/systemd/system/vps-setup-traefik-recover.service <<'EOF'
+[Unit]
+Description=Start dokploy-traefik when Docker left it stopped
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vps-setup-traefik-recover
+
+[Install]
+WantedBy=docker.service
+EOF
+    systemctl daemon-reload || handle_error "systemctl daemon-reload failed"
+    systemctl enable vps-setup-traefik-recover.service >/dev/null 2>&1 \
+        || handle_error "Failed to enable vps-setup-traefik-recover.service"
+    print_success "Traefik recovery runs on every Docker start"
+
+    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 \
+        || handle_error "Failed to enable the apt timers"
+
+    # The only apt file this script owns, published last. It sorts after the
+    # distro's 20auto-upgrades and 50unattended-upgrades, so its values win,
+    # and deleting it takes its settings away again.
+    #
+    # It is checked in a staged copy of apt.conf.d and only then moved into
+    # place. A file sorting after ours can still override it, and half of the
+    # policy in effect could mean a reboot at a time nobody chose.
+    local apt_conf="/etc/apt/apt.conf.d/52vps-setup-auto-updates"
+    local stage
+    stage=$(mktemp -d /etc/apt/.vps-setup-stage.XXXXXX) \
+        || handle_error "Failed to create a staging directory in /etc/apt"
+    if ! cp -a /etc/apt/apt.conf.d "$stage/parts"; then
+        rm -rf "$stage"
+        handle_error "Failed to copy /etc/apt/apt.conf.d for the policy check"
+    fi
+    cat > "$stage/parts/${apt_conf##*/}" <<EOF
+// Written by vps_setup (setup_dokploy_host.sh). Re-run the script to change it.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "$reboot_time";
+// Docker Engine is updated by hand. Ubuntu's own docker.io package would
+// otherwise follow the security pocket to a new major version.
+Unattended-Upgrade::Package-Blacklist {
+        "docker.io";
+        "docker-ce";
+};
+EOF
+    printf 'Dir::Etc::Parts "%s";\n' "$stage/parts" > "$stage/apt.conf"
+
+    local problem
+    problem=$(apt_policy_problem "$stage/apt.conf" "$reboot_time")
+    if [[ -n "$problem" ]]; then
+        rm -rf "$stage"
+        handle_error "$problem The update policy was not changed."
+    fi
+    if ! mv -f "$stage/parts/${apt_conf##*/}" "$apt_conf"; then
+        rm -rf "$stage"
+        handle_error "Failed to write $apt_conf"
+    fi
+    rm -rf "$stage"
+    print_success "Security updates daily, reboot at $reboot_time when one is pending"
+
+    if [[ -e /run/systemd/shutdown/scheduled ]]; then
+        print_warning "A shutdown or reboot is already queued (see /run/systemd/shutdown/scheduled). This run did not change it."
+        print_warning "'shutdown -c' cancels it."
+    fi
+}
+
 phase_deploy_repo() {
-    print_step "Phase 6: Copy repo to /home/$SETUP_USERNAME/"
+    print_step "Phase 7: Copy repo to /home/$SETUP_USERNAME/"
 
     local script_dir
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -447,9 +612,11 @@ phase_deploy_repo() {
         handle_error "Failed to chown $target_repo_dir"
     fi
 
-    chmod 700 "$target_repo_dir/setup_git.sh" 2>/dev/null && \
-        print_success "setup_git.sh is executable" || \
+    if chmod 700 "$target_repo_dir/setup_git.sh" 2>/dev/null; then
+        print_success "setup_git.sh is executable"
+    else
         print_warning "Could not chmod setup_git.sh (file may be missing)"
+    fi
 
     DEPLOYED_REPO_DIR="$target_repo_dir"
 }
@@ -482,6 +649,10 @@ phase_summary() {
     print_info "  • UFW:        active (22/tcp, 80/tcp, 443/tcp, 443/udp)"
     print_info "  • Fail2Ban:   active (sshd jail, 5 fails / 10 min / 10 min ban)"
     echo
+    print_info "Automatic updates"
+    print_info "  • Updates:    security updates daily (Docker Engine is not updated)"
+    print_info "  • Reboot:     $SETUP_REBOOT_TIME server time, only when one is pending"
+    echo
     print_info "Connection details"
     print_info "  • SSH:        ssh $SETUP_USERNAME@$server_ip"
     if [[ -n "$DEPLOYED_REPO_DIR" ]]; then
@@ -497,11 +668,24 @@ phase_summary() {
 }
 
 main() {
+    # Files written below must not inherit a loose umask from the root shell.
+    umask 022
+
     local SETUP_USERNAME=""
     local SETUP_USER_PREEXISTED=false
     local SETUP_SSH_KEY_INSTALLED=false
     local SSHD_BACKUP_FILE=""
     local DEPLOYED_REPO_DIR=""
+    local SETUP_REBOOT_TIME=""
+
+    if [[ "${1:-}" == "--auto-updates-only" ]]; then
+        preflight
+        echo
+        phase_auto_updates
+        return 0
+    elif [[ $# -gt 0 ]]; then
+        handle_error "Unknown argument: $1 (the only option is --auto-updates-only)"
+    fi
 
     echo
     print_info "🚀 Starting Dokploy host setup..."
@@ -517,6 +701,8 @@ main() {
     phase_fail2ban
     echo
     phase_ufw
+    echo
+    phase_auto_updates
     echo
     phase_deploy_repo
     echo
