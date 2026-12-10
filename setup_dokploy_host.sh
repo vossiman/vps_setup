@@ -488,50 +488,66 @@ phase_auto_updates() {
 # The local daemon, whatever Docker context root has selected.
 export DOCKER_HOST=unix:///var/run/docker.sock
 net=dokploy-network
+traefik=dokploy-traefik
 
-# Prints the containers to start: dokploy-traefik whenever it is stopped, and
-# any other container with a restart policy that Docker could not start
-# because a network was missing. One stopped by hand has no such error.
+# Starts dokploy-traefik when it exists and is stopped, whether or not the
+# overlay is up: it may be startable on its other networks.
+traefik_up() {
+    found=$(docker ps -aq --filter "name=^${traefik}\$") || return 1
+    [ -z "$found" ] && return 0
+    running=$(docker inspect -f '{{.State.Running}}' "$traefik") || return 1
+    [ "$running" = true ] && return 0
+    docker start "$traefik" >/dev/null 2>&1 || return 1
+    echo "started $traefik"
+}
+
+# Prints the containers on dokploy-network that have a restart policy and
+# that Docker could not start because a network was missing. One stopped by
+# hand has no such error. Fails when the scan could not be completed.
 stalled() {
-    docker ps -aq --filter status=exited --filter status=created |
-    while read -r id; do
-        info=$(docker inspect -f '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Error}}' "$id" 2>/dev/null) || continue
+    ids=$(docker ps -aq --filter status=exited --filter status=created) || return 1
+    for id in $ids; do
+        info=$(docker inspect -f '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.NetworkMode}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}|{{.State.Error}}' "$id") || return 1
         name=${info%%|*}
         rest=${info#*|}
         policy=${rest%%|*}
+        rest=${rest#*|}
+        nets=${rest%%|*}
         err=${rest#*|}
-        if [ "$name" = /dokploy-traefik ]; then
-            echo "$id"
-            continue
-        fi
+        [ "$name" = "/$traefik" ] && continue
         case "$policy" in always|unless-stopped|on-failure) ;; *) continue ;; esac
+        case " $nets " in *" $net "*) ;; *) continue ;; esac
         case "$err" in *network*"not found"*) echo "$id" ;; esac
     done
 }
 
-# Docker may still be making its own attempts, so a scan only counts once
-# the daemon answers for the network, and three clean scans in a row end it.
+# Docker may still be making its own attempts, so the run ends only after
+# three complete scans in a row found nothing to start.
 tries=0
 clean=0
 while [ "$tries" -lt 30 ]; do
     tries=$((tries + 1))
-    if docker network inspect "$net" >/dev/null 2>&1; then
-        ids=$(stalled)
-        if [ -z "$ids" ]; then
-            clean=$((clean + 1))
-            [ "$clean" -ge 3 ] && exit 0
-        else
-            clean=0
-            for id in $ids; do
-                if docker start "$id" >/dev/null 2>&1; then
-                    echo "started $(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)"
-                fi
-            done
-        fi
+    ok=true
+    traefik_up || ok=false
+    if docker network inspect "$net" >/dev/null 2>&1 && ids=$(stalled); then
+        for id in $ids; do
+            ok=false
+            if docker start "$id" >/dev/null 2>&1; then
+                echo "started $(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)"
+            fi
+        done
+    else
+        ok=false
+    fi
+    if $ok; then
+        clean=$((clean + 1))
+        [ "$clean" -ge 3 ] && exit 0
+    else
+        clean=0
     fi
     sleep 10
 done
-echo "still stopped after 5 minutes: $(stalled | tr '\n' ' ')" >&2
+echo "recovery not complete after 5 minutes; still stopped: $(stalled | tr '\n' ' ')" >&2
 exit 1
 EOF
     chmod 755 /usr/local/sbin/vps-setup-overlay-recover \
