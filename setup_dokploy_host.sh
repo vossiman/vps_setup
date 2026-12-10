@@ -476,55 +476,91 @@ phase_auto_updates() {
     fi
 
     # Goes in before the reboot policy below: unattended reboots are only safe
-    # with it. When Docker starts it can bring up dokploy-traefik before the
-    # swarm network exists and does not try again, which leaves every site on
-    # the box offline. Dokploy heals that itself on the panel host only
-    # (Dokploy docs: "Traefik is not running after a reboot").
-    cat > /usr/local/sbin/vps-setup-traefik-recover <<'EOF'
+    # with it. When Docker starts, it tries each container on the swarm
+    # network dokploy-network once, can do that before the network exists,
+    # and does not try again (moby#32607). That left umami down after two
+    # reboots of infrabox, and it leaves every site on a box offline when it
+    # hits dokploy-traefik. Dokploy heals Traefik itself on the panel host
+    # only (Dokploy docs: "Traefik is not running after a reboot").
+    cat > /usr/local/sbin/vps-setup-overlay-recover <<'EOF'
 #!/bin/sh
 # Written by vps_setup (setup_dokploy_host.sh).
 # The local daemon, whatever Docker context root has selected.
 export DOCKER_HOST=unix:///var/run/docker.sock
-name=dokploy-traefik
+net=dokploy-network
+
+# Prints the containers to start: dokploy-traefik whenever it is stopped, and
+# any other container with a restart policy that Docker could not start
+# because a network was missing. One stopped by hand has no such error.
+stalled() {
+    docker ps -aq --filter status=exited --filter status=created |
+    while read -r id; do
+        info=$(docker inspect -f '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Error}}' "$id" 2>/dev/null) || continue
+        name=${info%%|*}
+        rest=${info#*|}
+        policy=${rest%%|*}
+        err=${rest#*|}
+        if [ "$name" = /dokploy-traefik ]; then
+            echo "$id"
+            continue
+        fi
+        case "$policy" in always|unless-stopped|on-failure) ;; *) continue ;; esac
+        case "$err" in *network*"not found"*) echo "$id" ;; esac
+    done
+}
+
+# Docker may still be making its own attempts, so a scan only counts once
+# the daemon answers for the network, and three clean scans in a row end it.
 tries=0
+clean=0
 while [ "$tries" -lt 30 ]; do
-    # A failed query is retried: only a daemon that answers can say the
-    # container does not exist.
-    if ids=$(docker ps -aq --filter "name=^${name}\$" 2>/dev/null); then
-        [ -z "$ids" ] && exit 0
-        running=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)
-        [ "$running" = true ] && exit 0
-        if docker start "$name" >/dev/null 2>&1; then
-            echo "started $name"
-            exit 0
+    tries=$((tries + 1))
+    if docker network inspect "$net" >/dev/null 2>&1; then
+        ids=$(stalled)
+        if [ -z "$ids" ]; then
+            clean=$((clean + 1))
+            [ "$clean" -ge 3 ] && exit 0
+        else
+            clean=0
+            for id in $ids; do
+                if docker start "$id" >/dev/null 2>&1; then
+                    echo "started $(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)"
+                fi
+            done
         fi
     fi
-    tries=$((tries + 1))
     sleep 10
 done
-echo "could not start $name" >&2
+echo "still stopped after 5 minutes: $(stalled | tr '\n' ' ')" >&2
 exit 1
 EOF
-    chmod 755 /usr/local/sbin/vps-setup-traefik-recover \
-        || handle_error "Failed to chmod vps-setup-traefik-recover"
+    chmod 755 /usr/local/sbin/vps-setup-overlay-recover \
+        || handle_error "Failed to chmod vps-setup-overlay-recover"
     # WantedBy=docker.service: runs on every Docker start, at boot and after a
     # daemon restart alike.
-    cat > /etc/systemd/system/vps-setup-traefik-recover.service <<'EOF'
+    cat > /etc/systemd/system/vps-setup-overlay-recover.service <<'EOF'
 [Unit]
-Description=Start dokploy-traefik when Docker left it stopped
+Description=Start containers Docker left stopped because dokploy-network was not ready
 After=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/vps-setup-traefik-recover
+ExecStart=/usr/local/sbin/vps-setup-overlay-recover
 
 [Install]
 WantedBy=docker.service
 EOF
     systemctl daemon-reload || handle_error "systemctl daemon-reload failed"
-    systemctl enable vps-setup-traefik-recover.service >/dev/null 2>&1 \
-        || handle_error "Failed to enable vps-setup-traefik-recover.service"
-    print_success "Traefik recovery runs on every Docker start"
+    systemctl enable vps-setup-overlay-recover.service >/dev/null 2>&1 \
+        || handle_error "Failed to enable vps-setup-overlay-recover.service"
+    # Its Traefik-only predecessor; the new unit covers Traefik too.
+    if [ -e /etc/systemd/system/vps-setup-traefik-recover.service ]; then
+        systemctl disable vps-setup-traefik-recover.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/vps-setup-traefik-recover.service \
+            /usr/local/sbin/vps-setup-traefik-recover
+        systemctl daemon-reload || handle_error "systemctl daemon-reload failed"
+    fi
+    print_success "Overlay recovery runs on every Docker start"
 
     systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 \
         || handle_error "Failed to enable the apt timers"
